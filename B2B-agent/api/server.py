@@ -1,4 +1,6 @@
 
+import logging
+
 from threading import RLock
 from uuid import uuid4
 
@@ -11,7 +13,22 @@ from agent.graph import grafo
 
 
 # ============================================================
-# 1. CONFIGURAÇÃO DA API
+# 1. CONFIGURAÇÃO DE LOGS
+# ============================================================
+
+# Permite registrar erros completos no terminal.
+# O traceback ajuda a identificar exatamente onde ocorreu a falha.
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+)
+
+logger = logging.getLogger(__name__)
+
+
+# ============================================================
+# 2. CONFIGURAÇÃO DA API
 # ============================================================
 
 app = FastAPI(
@@ -20,17 +37,18 @@ app = FastAPI(
     version="1.0.0"
 )
 
-# Armazenamento temporário das conversas
+# Armazenamento temporário das conversas.
 # Cada thread_id representa uma conversa independente.
 
 SESSOES: dict[str, dict] = {}
 
-# Evita alterações simultâneas no estado da mesma sessão.
+# Evita alterações simultâneas no estado das sessões.
+
 LOCK = RLock()
 
 
 # ============================================================
-# 2. MODELO DE ENTRADA
+# 3. MODELO DE ENTRADA
 # ============================================================
 
 class ChatRequest(BaseModel):
@@ -48,7 +66,7 @@ class ChatRequest(BaseModel):
 
 
 # ============================================================
-# 3. FUNÇÃO AUXILIAR
+# 4. FUNÇÃO AUXILIAR
 # ============================================================
 
 def obter_resposta(estado: dict) -> str:
@@ -67,7 +85,7 @@ def obter_resposta(estado: dict) -> str:
 
 
 # ============================================================
-# 4. VERIFICAÇÃO DE SAÚDE
+# 5. VERIFICAÇÃO DE SAÚDE
 # ============================================================
 
 @app.get("/health")
@@ -81,7 +99,7 @@ def health_check():
 
 
 # ============================================================
-# 5. ENDPOINT DE CONVERSAÇÃO
+# 6. ENDPOINT DE CONVERSAÇÃO
 # ============================================================
 
 @app.post("/chat")
@@ -99,17 +117,17 @@ def conversar(request: ChatRequest):
 
         estado_anterior = SESSOES.get(thread_id, {})
 
-        # Recupera o histórico existente
+        # Recupera o histórico existente.
         mensagens = list(
             estado_anterior.get("messages", [])
         )
 
-        # Adiciona a nova mensagem do analista
+        # Adiciona a nova mensagem do analista.
         mensagens.append(
             HumanMessage(content=request.mensagem)
         )
 
-        # Prepara o estado de entrada
+        # Prepara o estado de entrada.
         entrada = {
             **estado_anterior,
             "messages": mensagens,
@@ -124,10 +142,19 @@ def conversar(request: ChatRequest):
                 }
             )
 
-            # Armazena o estado para a próxima mensagem
+            # Armazena o estado para a próxima mensagem.
             SESSOES[thread_id] = resultado
 
         except Exception as erro:
+
+            # Registra a exceção completa e o traceback no terminal.
+            # Não expõe detalhes internos ao consumidor da API.
+
+            logger.exception(
+                "Falha na execução do LangGraph. thread_id=%s",
+                thread_id
+            )
+
             raise HTTPException(
                 status_code=500,
                 detail=(
@@ -136,10 +163,10 @@ def conversar(request: ChatRequest):
                 )
             ) from erro
 
-    # Recupera a resposta
+    # Recupera a resposta.
     resposta = obter_resposta(resultado)
 
-    # Identifica a situação da conversa
+    # Identifica a situação da conversa.
     if resultado.get("aguardando_confirmacao"):
         status = "aguardando_confirmacao"
 

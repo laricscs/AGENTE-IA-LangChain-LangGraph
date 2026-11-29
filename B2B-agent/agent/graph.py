@@ -67,7 +67,6 @@ class SolicitarInclusaoInput(BaseModel):
     """Dados necessários para formalizar uma inclusão."""
 
     empresa_id: int = Field(gt=0)
-
     assinatura_id: int = Field(gt=0)
 
     quantidade: int = Field(
@@ -112,8 +111,12 @@ ferramentas_modelo = [
 
 llm_com_ferramentas = llm.bind_tools(ferramentas_modelo)
 
-# Somente ferramentas de consulta podem ser executadas
-# diretamente pelo ToolNode.
+# Mantemos a formalização obrigatória para solicitações
+# completas em assinaturas ATIVAS.
+llm_solicitacao_obrigatoria = llm.bind_tools(
+    [solicitar_inclusao],
+    tool_choice="solicitar_inclusao"
+)
 
 ferramentas_consulta = [
     buscar_empresa,
@@ -150,9 +153,10 @@ def obter_ultima_mensagem_humana(state: AgentState):
 
 
 def normalizar_texto(texto: str) -> str:
-    """Normaliza texto para comparação de confirmações."""
+    """Normaliza texto para comparação."""
 
     texto = unicodedata.normalize("NFKD", texto)
+
     texto = "".join(
         caractere
         for caractere in texto
@@ -165,22 +169,192 @@ def normalizar_texto(texto: str) -> str:
     return " ".join(texto.split())
 
 
+def obter_historico_humano(state: AgentState) -> str:
+    """Reúne as mensagens do analista para verificar os dados informados."""
+
+    mensagens = [
+        str(mensagem.content)
+        for mensagem in state.get("messages", [])
+        if isinstance(mensagem, HumanMessage)
+    ]
+
+    return normalizar_texto(" ".join(mensagens))
+
+
+def possui_dados_explicitos_para_inclusao(state: AgentState) -> bool:
+    """
+    Verifica se o analista informou quantidade e motivo.
+
+    Evita formalizar uma solicitação quando faltam informações.
+    """
+
+    historico = obter_historico_humano(state)
+
+    possui_intencao = bool(
+        re.search(
+            r"\b(incluir|adicionar|acrescentar|inclusao)\b",
+            historico
+        )
+    )
+
+    possui_quantidade = bool(
+        re.search(
+            r"\b\d+\s*creditos?\b",
+            historico
+        )
+    )
+
+    correspondencia_motivo = re.search(
+        r"\b(motivo|justificativa)\s*(?:e|:)?\s*(.+)",
+        historico
+    )
+
+    possui_motivo = (
+        correspondencia_motivo is not None
+        and len(correspondencia_motivo.group(2).strip()) >= 3
+    )
+
+    return (
+        possui_intencao
+        and possui_quantidade
+        and possui_motivo
+    )
+
+
+def obter_empresa_e_assinatura_unicas(state: AgentState):
+    """
+    Retorna empresa e assinatura somente quando existe
+    exatamente uma correspondência de cada.
+    """
+
+    empresas = state.get("empresas_encontradas", [])
+    assinaturas = state.get("assinaturas_encontradas", [])
+
+    if not isinstance(empresas, list) or len(empresas) != 1:
+        return None, None
+
+    if not isinstance(assinaturas, list) or len(assinaturas) != 1:
+        return None, None
+
+    return empresas[0], assinaturas[0]
+
+
+def assinatura_esta_ativa(state: AgentState) -> bool:
+    """Verifica se a única assinatura encontrada está ativa."""
+
+    _, assinatura = obter_empresa_e_assinatura_unicas(state)
+
+    if assinatura is None:
+        return False
+
+    status = str(
+        assinatura.get("status", "")
+    ).strip().upper()
+
+    return status == "ATIVA"
+
+
+def deve_bloquear_assinatura_inativa(state: AgentState) -> bool:
+    """
+    Identifica uma solicitação completa vinculada a uma
+    assinatura que não está ativa.
+
+    O bloqueio ocorre antes de chamar o modelo.
+    """
+
+    empresa, assinatura = obter_empresa_e_assinatura_unicas(state)
+
+    if empresa is None or assinatura is None:
+        return False
+
+    possui_solicitacao_completa = (
+        possui_dados_explicitos_para_inclusao(state)
+    )
+
+    status = str(
+        assinatura.get("status", "")
+    ).strip().upper()
+
+    return (
+        possui_solicitacao_completa
+        and status != "ATIVA"
+    )
+
+
+def deve_forcar_solicitacao(state: AgentState) -> bool:
+    """
+    Obriga a formalização quando empresa e assinatura
+    foram identificadas sem ambiguidade, a assinatura está
+    ativa e o pedido está completo.
+    """
+
+    empresa, assinatura = obter_empresa_e_assinatura_unicas(state)
+
+    return (
+        empresa is not None
+        and assinatura is not None
+        and assinatura_esta_ativa(state)
+        and possui_dados_explicitos_para_inclusao(state)
+    )
+
+
 # ============================================================
 # 6. NÓ DO AGENTE
 # ============================================================
 
 def agente_node(state: AgentState) -> dict:
-    """
-    Interpreta a mensagem do analista e decide
-    quais ferramentas precisam ser utilizadas.
-    """
+    """Interpreta a mensagem e decide quais ferramentas utilizar."""
+
+    # Regra de negócio determinística:
+    # uma assinatura inativa nunca pode receber créditos.
+    #
+    # O bloqueio acontece antes de chamar a Groq.
+    if deve_bloquear_assinatura_inativa(state):
+
+        empresa, assinatura = obter_empresa_e_assinatura_unicas(state)
+
+        mensagem = (
+            "Não é possível incluir créditos porque a assinatura "
+            "da empresa está INATIVA.\n\n"
+            f"**Empresa:** {empresa.get('nome_fantasia')}\n"
+            f"**ID da empresa:** {empresa.get('id')}\n"
+            f"**Assinatura:** {assinatura.get('id')}\n"
+            f"**Plano:** {assinatura.get('plano')}\n"
+            f"**Status:** {assinatura.get('status')}\n"
+            f"**Saldo atual:** {assinatura.get('saldo_creditos_api')}\n\n"
+            "A inclusão de créditos foi bloqueada. "
+            "Nenhuma alteração foi realizada.\n\n"
+            "A ativação da assinatura não faz parte das operações "
+            "permitidas por este agente. Entre em contato com "
+            "a equipe responsável pela gestão da assinatura."
+        )
+
+        return {
+            "validacao_aprovada": False,
+            "aguardando_confirmacao": False,
+            "operacao_executada": False,
+            "mensagem_validacao": mensagem,
+            "resultado": mensagem,
+            "messages": [
+                AIMessage(content=mensagem)
+            ],
+            "iteracoes": state.get("iteracoes", 0) + 1
+        }
 
     mensagens = [
         SystemMessage(content=SYSTEM_PROMPT),
         *state.get("messages", [])
     ]
 
-    resposta = llm_com_ferramentas.invoke(mensagens)
+    # Assinatura ativa e solicitação completa:
+    # formalização obrigatória.
+    if deve_forcar_solicitacao(state):
+        resposta = llm_solicitacao_obrigatoria.invoke(mensagens)
+
+    # Demais situações:
+    # o modelo pode responder normalmente ou consultar ferramentas.
+    else:
+        resposta = llm_com_ferramentas.invoke(mensagens)
 
     return {
         "messages": [resposta],
@@ -193,10 +367,7 @@ def agente_node(state: AgentState) -> dict:
 # ============================================================
 
 def atualizar_estado_node(state: AgentState) -> dict:
-    """
-    Atualiza os dados operacionais com o resultado
-    da última ferramenta executada.
-    """
+    """Atualiza os dados operacionais com o resultado da ferramenta."""
 
     mensagens = state.get("messages", [])
 
@@ -219,15 +390,20 @@ def atualizar_estado_node(state: AgentState) -> dict:
     atualizacoes = {}
 
     if not isinstance(resultado, list):
+
+        mensagem_erro = (
+            resultado.get("erro", "Não foi possível consultar a API.")
+            if isinstance(resultado, dict)
+            else str(resultado)
+        )
+
         return {
-            "resultado": (
-                resultado.get("erro", "Não foi possível consultar a API.")
-                if isinstance(resultado, dict)
-                else str(resultado)
-            )
+            "resultado": mensagem_erro,
+            "messages": [
+                AIMessage(content=mensagem_erro)
+            ]
         }
 
-    # Resultado da pesquisa de empresas
     if mensagem_ferramenta.name == "buscar_empresa":
 
         atualizacoes.update({
@@ -247,12 +423,12 @@ def atualizar_estado_node(state: AgentState) -> dict:
                 resultado[0].get("nome_fantasia")
             )
 
-    # Resultado da consulta de assinaturas
     elif mensagem_ferramenta.name == "consultar_assinatura":
 
         atualizacoes["assinaturas_encontradas"] = resultado
 
         if len(resultado) == 1:
+
             assinatura = resultado[0]
 
             atualizacoes.update({
@@ -270,14 +446,25 @@ def atualizar_estado_node(state: AgentState) -> dict:
 # 8. VALIDAÇÃO DA SOLICITAÇÃO
 # ============================================================
 
+def bloquear_validacao(mensagem: str) -> dict:
+    """Bloqueia uma solicitação que não atende às regras."""
+
+    return {
+        "validacao_aprovada": False,
+        "aguardando_confirmacao": False,
+        "operacao_executada": False,
+        "mensagem_validacao": mensagem,
+        "resultado": mensagem,
+        "messages": [
+            AIMessage(content=mensagem)
+        ]
+    }
+
+
 def validar_node(state: AgentState) -> dict:
-    """
-    Valida os dados da solicitação antes de solicitar
-    autorização para executar a operação.
-    """
+    """Valida os dados antes de solicitar autorização."""
 
     ultima_mensagem = state["messages"][-1]
-
     chamadas = getattr(ultima_mensagem, "tool_calls", [])
 
     chamadas_inclusao = [
@@ -287,27 +474,16 @@ def validar_node(state: AgentState) -> dict:
     ]
 
     if len(chamadas) != 1 or len(chamadas_inclusao) != 1:
-        return {
-            "validacao_aprovada": False,
-            "aguardando_confirmacao": False,
-            "mensagem_validacao": (
-                "A solicitação precisa ser formalizada separadamente "
-                "das demais ferramentas."
-            ),
-            "resultado": "Solicitação não autorizada.",
-            "messages": [
-                AIMessage(
-                    content="Não foi possível validar a solicitação."
-                )
-            ]
-        }
+        return bloquear_validacao(
+            "A solicitação precisa ser formalizada separadamente "
+            "das demais ferramentas."
+        )
 
     dados = chamadas_inclusao[0]["args"]
 
     empresa_id = dados["empresa_id"]
     assinatura_id = dados["assinatura_id"]
 
-    # Confirma que a empresa foi encontrada
     empresas = state.get("empresas_encontradas", [])
 
     empresa_selecionada = [
@@ -317,14 +493,11 @@ def validar_node(state: AgentState) -> dict:
     ]
 
     if len(empresa_selecionada) != 1:
-        mensagem = (
+        return bloquear_validacao(
             "A empresa não foi confirmada pelos resultados "
             "da consulta. Pesquise novamente."
         )
 
-        return bloquear_validacao(mensagem)
-
-    # Confirma que a assinatura pertence à empresa
     assinaturas = state.get("assinaturas_encontradas", [])
 
     assinatura_selecionada = [
@@ -335,13 +508,10 @@ def validar_node(state: AgentState) -> dict:
     ]
 
     if len(assinatura_selecionada) != 1:
-        mensagem = (
+        return bloquear_validacao(
             "A assinatura não foi confirmada para a empresa escolhida."
         )
 
-        return bloquear_validacao(mensagem)
-
-    # Executa as regras de negócio em Python
     resultado = validar_inclusao_creditos(
         empresas_encontradas=empresa_selecionada,
         assinaturas_encontradas=assinaturas,
@@ -384,20 +554,9 @@ def validar_node(state: AgentState) -> dict:
         "aguardando_confirmacao": True,
         "operacao_executada": False,
         "resultado": mensagem,
-        "messages": [AIMessage(content=mensagem)]
-    }
-
-
-def bloquear_validacao(mensagem: str) -> dict:
-    """Bloqueia uma solicitação que não atende às regras."""
-
-    return {
-        "validacao_aprovada": False,
-        "mensagem_validacao": mensagem,
-        "aguardando_confirmacao": False,
-        "operacao_executada": False,
-        "resultado": mensagem,
-        "messages": [AIMessage(content=mensagem)]
+        "messages": [
+            AIMessage(content=mensagem)
+        ]
     }
 
 
@@ -409,8 +568,8 @@ def confirmar_node(state: AgentState) -> dict:
     """
     Interpreta a confirmação do analista.
 
-    Se houver autorização, consulta novamente a API,
-    valida os dados atualizados e executa a inclusão.
+    Revalida os dados e executa a inclusão somente após autorização.
+    Atualiza o saldo no estado com o retorno da API SaaS.
     """
 
     mensagem_humana = obter_ultima_mensagem_humana(state)
@@ -418,7 +577,9 @@ def confirmar_node(state: AgentState) -> dict:
     if mensagem_humana is None:
         return {}
 
-    texto = normalizar_texto(str(mensagem_humana.content))
+    texto = normalizar_texto(
+        str(mensagem_humana.content)
+    )
 
     confirmacoes = {
         "confirmo",
@@ -440,20 +601,23 @@ def confirmar_node(state: AgentState) -> dict:
         "desistir"
     }
 
-    # Verifica se o analista deseja cancelar
     if texto in cancelamentos:
 
-        mensagem = "A solicitação foi cancelada. Nenhum crédito foi adicionado."
+        mensagem = (
+            "A solicitação foi cancelada. "
+            "Nenhum crédito foi adicionado."
+        )
 
         return {
             "aguardando_confirmacao": False,
             "validacao_aprovada": False,
             "operacao_executada": False,
             "resultado": mensagem,
-            "messages": [AIMessage(content=mensagem)]
+            "messages": [
+                AIMessage(content=mensagem)
+            ]
         }
 
-    # Exige uma confirmação explícita
     if texto not in confirmacoes:
 
         mensagem = (
@@ -463,10 +627,11 @@ def confirmar_node(state: AgentState) -> dict:
 
         return {
             "resultado": mensagem,
-            "messages": [AIMessage(content=mensagem)]
+            "messages": [
+                AIMessage(content=mensagem)
+            ]
         }
 
-    # Recupera os dados previamente validados
     empresa_id = state.get("empresa_id")
     assinatura_id = state.get("assinatura_id")
     nome_empresa = state.get("nome_empresa")
@@ -480,14 +645,15 @@ def confirmar_node(state: AgentState) -> dict:
         nome_empresa,
         quantidade,
         motivo,
-        state.get("validacao_aprovada")
+        state.get("validacao_aprovada"),
+        state.get("aguardando_confirmacao")
     ]):
         return bloquear_validacao(
             "Não foi possível recuperar os dados da solicitação."
         )
 
     # --------------------------------------------------------
-    # Consulta novamente a empresa
+    # Consulta novamente a empresa.
     # --------------------------------------------------------
 
     empresas_atuais = buscar_empresa.invoke({
@@ -511,7 +677,7 @@ def confirmar_node(state: AgentState) -> dict:
         )
 
     # --------------------------------------------------------
-    # Consulta novamente a assinatura
+    # Consulta novamente a assinatura.
     # --------------------------------------------------------
 
     assinaturas_atuais = consultar_assinatura.invoke({
@@ -536,7 +702,7 @@ def confirmar_node(state: AgentState) -> dict:
         )
 
     # --------------------------------------------------------
-    # Executa novamente as regras de negócio
+    # Executa novamente as regras de negócio.
     # --------------------------------------------------------
 
     resultado_validacao = validar_inclusao_creditos(
@@ -553,7 +719,7 @@ def confirmar_node(state: AgentState) -> dict:
         )
 
     # --------------------------------------------------------
-    # Executa a inclusão na API SaaS
+    # Executa a inclusão na API SaaS.
     # --------------------------------------------------------
 
     try:
@@ -564,28 +730,9 @@ def confirmar_node(state: AgentState) -> dict:
         })
 
     except Exception:
-        return {
-            "aguardando_confirmacao": False,
-            "validacao_aprovada": False,
-            "operacao_executada": False,
-            "resultado": (
-                "Não foi possível confirmar o resultado da operação. "
-                "Consulte o saldo na API antes de tentar novamente."
-            ),
-            "messages": [
-                AIMessage(
-                    content=(
-                        "Não foi possível confirmar o resultado da operação. "
-                        "Não tente novamente antes de consultar o saldo."
-                    )
-                )
-            ]
-        }
-
-    if isinstance(resposta, dict) and "erro" in resposta:
         mensagem = (
-            "A API SaaS não confirmou a inclusão: "
-            + resposta["erro"]
+            "Não foi possível confirmar o resultado da operação. "
+            "Consulte o saldo na API antes de tentar novamente."
         )
 
         return {
@@ -593,7 +740,65 @@ def confirmar_node(state: AgentState) -> dict:
             "validacao_aprovada": False,
             "operacao_executada": False,
             "resultado": mensagem,
-            "messages": [AIMessage(content=mensagem)]
+            "messages": [
+                AIMessage(content=mensagem)
+            ]
+        }
+
+    if isinstance(resposta, dict) and "erro" in resposta:
+
+        mensagem = (
+            "A API SaaS não confirmou a inclusão: "
+            + str(resposta["erro"])
+        )
+
+        return {
+            "aguardando_confirmacao": False,
+            "validacao_aprovada": False,
+            "operacao_executada": False,
+            "resultado": mensagem,
+            "messages": [
+                AIMessage(content=mensagem)
+            ]
+        }
+
+    # --------------------------------------------------------
+    # ATUALIZAÇÃO DO SALDO NO ESTADO DO LANGGRAPH
+    # --------------------------------------------------------
+
+    novo_saldo = None
+
+    if isinstance(resposta, dict):
+        novo_saldo = resposta.get("saldo_creditos_api")
+
+    if (
+        not isinstance(novo_saldo, int)
+        or isinstance(novo_saldo, bool)
+        or novo_saldo < 0
+    ):
+        mensagem_saldo = (
+            "A operação foi confirmada pela API, mas não foi possível "
+            "recuperar o saldo atualizado na resposta."
+        )
+
+        mensagem = (
+            "Inclusão de créditos realizada com sucesso!\n\n"
+            f"**Empresa:** {nome_empresa}\n"
+            f"**Assinatura:** {assinatura_id}\n"
+            f"**Créditos adicionados:** {quantidade}\n"
+            f"**Motivo:** {motivo}\n\n"
+            f"{mensagem_saldo}\n\n"
+            f"**Resposta da API SaaS:** {resposta}"
+        )
+
+        return {
+            "aguardando_confirmacao": False,
+            "validacao_aprovada": True,
+            "operacao_executada": True,
+            "resultado": mensagem,
+            "messages": [
+                AIMessage(content=mensagem)
+            ]
         }
 
     mensagem = (
@@ -602,15 +807,19 @@ def confirmar_node(state: AgentState) -> dict:
         f"**Assinatura:** {assinatura_id}\n"
         f"**Créditos adicionados:** {quantidade}\n"
         f"**Motivo:** {motivo}\n\n"
-        f"**Confirmação da API SaaS:** {resposta}"
+        f"**Saldo anterior:** {state.get('saldo_atual')}\n"
+        f"**Novo saldo confirmado:** {novo_saldo}"
     )
 
     return {
+        "saldo_atual": novo_saldo,
         "aguardando_confirmacao": False,
         "validacao_aprovada": True,
         "operacao_executada": True,
         "resultado": mensagem,
-        "messages": [AIMessage(content=mensagem)]
+        "messages": [
+            AIMessage(content=mensagem)
+        ]
     }
 
 
@@ -624,6 +833,7 @@ def finalizar_node(state: AgentState) -> dict:
     for mensagem in reversed(state.get("messages", [])):
 
         if isinstance(mensagem, AIMessage) and mensagem.content:
+
             conteudo = mensagem.content
 
             if isinstance(conteudo, list):
@@ -648,7 +858,9 @@ def limite_iteracoes_node(state: AgentState) -> dict:
 
     return {
         "resultado": mensagem,
-        "messages": [AIMessage(content=mensagem)]
+        "messages": [
+            AIMessage(content=mensagem)
+        ]
     }
 
 
@@ -666,14 +878,18 @@ def decidir_entrada(state: AgentState) -> str:
 
 
 def decidir_proximo_passo(state: AgentState) -> str:
-    """Decide qual etapa deve ser executada."""
+    """Decide qual etapa será executada."""
 
     if state.get("iteracoes", 0) >= LIMITE_ITERACOES:
         return "limite"
 
     ultima_mensagem = state["messages"][-1]
 
-    chamadas = getattr(ultima_mensagem, "tool_calls", [])
+    chamadas = getattr(
+        ultima_mensagem,
+        "tool_calls",
+        []
+    )
 
     if not chamadas:
         return "finalizar"
@@ -685,15 +901,6 @@ def decidir_proximo_passo(state: AgentState) -> str:
         return "validar"
 
     return "ferramentas"
-
-
-def decidir_execucao(state: AgentState) -> str:
-    """Define se a solicitação foi validada."""
-
-    if state.get("validacao_aprovada"):
-        return END
-
-    return END
 
 
 # ============================================================
@@ -710,7 +917,6 @@ builder.add_node("confirmar", confirmar_node)
 builder.add_node("finalizar", finalizar_node)
 builder.add_node("limite", limite_iteracoes_node)
 
-# Entrada
 builder.add_conditional_edges(
     START,
     decidir_entrada,
@@ -720,7 +926,6 @@ builder.add_conditional_edges(
     }
 )
 
-# Processamento do agente
 builder.add_conditional_edges(
     "agente",
     decidir_proximo_passo,
@@ -732,17 +937,11 @@ builder.add_conditional_edges(
     }
 )
 
-# Consultas
 builder.add_edge("ferramentas", "atualizar_estado")
 builder.add_edge("atualizar_estado", "agente")
 
-# Validação: apresenta a solicitação e aguarda confirmação
 builder.add_edge("validar", END)
-
-# Confirmação: revalida e executa, se autorizada
 builder.add_edge("confirmar", END)
-
-# Encerramento
 builder.add_edge("finalizar", END)
 builder.add_edge("limite", END)
 
