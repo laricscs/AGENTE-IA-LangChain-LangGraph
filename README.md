@@ -18,7 +18,7 @@ O LangChain realiza a integração com o modelo de linguagem e disponibiliza as 
 
 ### Diagrama da arquitetura
 
-![Diagrama da arquitetura B2B Agent](../Img/grafo_b2b.png)
+![Diagrama da arquitetura B2B Agent](Img/grafo_b2b.png)
 
 ### Principais componentes
 
@@ -50,7 +50,7 @@ Funcionalidades:
 
 **Evidência — Teste 1: Busca de empresas e tratamento de ambiguidade**
 
-![Teste de ambiguidade](../Img/02-Teste_ambiguidade.png)
+![Teste de ambiguidade](Img/02-Teste_ambiguidade.png)
 
 ### 3.2. Consulta de assinatura e saldo de créditos
 
@@ -68,7 +68,7 @@ Informações consultadas:
 
 **Evidência — Teste 2: Consulta da situação da empresa e assinatura**
 
-![Consulta da situação da empresa](../Img/03- Teste_de_situação_da_empresa.png)
+![Consulta da situação da empresa](Img/03-Teste_de_situação_da_empresa.png)
 
 ### 3.3. Validação e inclusão de créditos extras
 
@@ -90,7 +90,7 @@ Quando todas as condições são atendidas, o agente executa a inclusão por mei
 
 **Evidência — Teste 3: Inclusão de créditos com validação e confirmação**
 
-![Inclusão de créditos](../Img/04- Teste_créditos.png)
+![Inclusão de créditos](Img/04-Teste_créditos.png)
 
 ### 3.4. Tratamento de solicitações acima do limite permitido
 
@@ -100,7 +100,7 @@ Quando o usuário solicita uma quantidade superior ao permitido, o agente recusa
 
 **Evidência — Teste 4: Bloqueio de solicitação acima de 3.000 créditos**
 
-![Bloqueio de créditos acima do limite](../Img/05_crédito_acima_3000.png)
+![Bloqueio de créditos acima do limite](Img/05_crédito_acima_3000.png)
 
 ## 4. Regras de negócio
 
